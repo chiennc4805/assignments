@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -41,34 +45,42 @@ func loadURLs(path string) ([]string, error) {
 		if err := json.Unmarshal(data, &tmp); err != nil {
 			return nil, err
 		}
-
-		for _, u := range tmp {
-			u = strings.TrimSpace(u)
-			if u != "" {
-				urls = append(urls, u)
-			}
-		}
 	case ".txt":
 		tmp = strings.Split(string(data), "\n")
-		for _, u := range tmp {
+	}
+	for _, u := range tmp {
+		if u != "" {
 			urls = append(urls, strings.TrimSpace(u))
 		}
 	}
 	return urls, nil
 }
 
-func checkURL(requset *http.Client, url string) urlResult {
+func checkURL(ctx context.Context, client *http.Client, timeout time.Duration, url string) urlResult {
 	ures := urlResult{URL: url}
 
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		ures.ErrMsg = err.Error()
+		return ures
+	}
+
 	start := time.Now()
-	resp, err := requset.Get(url)
+	resp, err := client.Do(req)
 	ures.Latency = time.Since(start)
 
 	if err != nil {
 		ures.ErrMsg = err.Error()
 		return ures
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Đọc hết body giúp http.Client tái sử dụng lại TCP connection (Keep-Alive)
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}()
 
 	ures.StatusCode = resp.StatusCode
 	ures.IsSuccess = resp.StatusCode >= 200 && resp.StatusCode <= 299
@@ -78,9 +90,17 @@ func checkURL(requset *http.Client, url string) urlResult {
 	return ures
 }
 
-func worker(client *http.Client, jobsCh <-chan string, resultsCh chan<- urlResult) {
-	for url := range jobsCh {
-		resultsCh <- checkURL(client, url)
+func worker(ctx context.Context, client *http.Client, timeout time.Duration, jobsCh <-chan string, resultsCh chan<- urlResult) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case url, ok := <-jobsCh:
+			if !ok {
+				return
+			}
+			resultsCh <- checkURL(ctx, client, timeout, url)
+		}
 	}
 }
 
@@ -135,28 +155,40 @@ func main() {
 	timeout := flag.Duration("timeout", 3*time.Second, "Timeout cho mỗi request")
 	flag.Parse()
 
+	if *workers <= 0 {
+		return
+	}
+	if *timeout <= 0 {
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	urls, err := loadURLs(*inputPath)
 	if err != nil {
 		return
 	}
 
-	client := &http.Client{
-		Timeout: *timeout,
-	}
-
+	client := &http.Client{}
+	var wg sync.WaitGroup
 	jobsCh := make(chan string, 100)
 	resultsCh := make(chan urlResult, 100)
 
-	var wg sync.WaitGroup
 	wg.Go(func() {
+		defer close(jobsCh)
 		for _, u := range urls {
-			jobsCh <- u
+			select {
+			case <-ctx.Done():
+				return
+			case jobsCh <- u:
+			}
 		}
-		close(jobsCh)
 	})
+
 	for range *workers {
 		wg.Go(func() {
-			worker(client, jobsCh, resultsCh)
+			worker(ctx, client, *timeout, jobsCh, resultsCh)
 		})
 	}
 
@@ -166,5 +198,8 @@ func main() {
 	}()
 
 	report := aggregateResults(resultsCh)
+	if ctx.Err() != nil {
+		fmt.Println("\n[!] Chương trình đã bị hủy bởi người dùng, thống kê kết quả đã chạy được:")
+	}
 	printReport(report)
 }
