@@ -1,0 +1,13 @@
+Bài tập: Mini In-Memory Key-Value Store qua HTTP (Làm quen net/http Server, sync.RWMutex, Middleware, Graceful Shutdown)
+- Mục tiêu: Thiết kế API cơ bản, xử lý race condition khi nhiều request ghi/đọc cùng lúc, và tắt server an toàn.
+- Đề bài: Xây dựng HTTP service lưu trữ Key-Value trên RAM có hỗ trợ TTL (thời gian hết hạn). 
+    - Endpoints:
+        - POST /keys (body: {"key": "a", "value": "123", "ttl_seconds": 60})
+        - GET /keys/{key} (trả 404 nếu không có hoặc đã hết hạn)
+        - DELETE /keys/{key}
+    - Chức năng bắt buộc:
+        - Thread-safe bằng sync.RWMutex.
+        - Có 1 background goroutine chạy định kỳ (dùng time.Ticker) để dọn các key đã hết hạn.
+        - Có logging middleware (log method, path, status code, duration).
+        - Graceful Shutdown: Khi nhận SIGINT/SIGTERM, dừng nhận request mới, đợi các request đang xử lý xong (tối đa 5s) và dừng background goroutine sạch sẽ.
+- Kiến thức Go by Example áp dụng: http-server, mutexes, tickers, signals, context.
